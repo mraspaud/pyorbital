@@ -485,6 +485,26 @@ class WhatAFitLeft(NamedTuple):
     systematic_rms: tuple
 
 
+def _trusted_points(gcps, misses, threshold):
+    """Return the placed control points, their misses, and which of them are not mismatches.
+
+    A point is a mismatch when its miss strays more than *threshold* from the median of
+    all the misses, each axis measured in its own robust standard deviation, read from
+    the median absolute deviation.
+    """
+    gcps = np.asarray(gcps, dtype=float)
+    misses = np.asarray(misses, dtype=float)
+    placed = np.all(np.isfinite(misses), axis=1) & np.all(np.isfinite(gcps), axis=1)
+    gcps, misses = gcps[placed], misses[placed]
+    if len(misses) == 0:
+        return gcps, misses, np.zeros(0, dtype=bool)
+    centre = np.median(misses, axis=0)
+    spread = _MAD_TO_SIGMA * np.median(np.abs(misses - centre), axis=0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        strays = np.hypot(*np.where(spread > 0, (misses - centre) / spread, 0.0).T)
+    return gcps, misses, strays <= threshold
+
+
 def judge_what_a_fit_left(gcps, misses, threshold=MISMATCH_THRESHOLD):
     """Judge the misses a navigation fit left on its control points.
 
@@ -498,18 +518,9 @@ def judge_what_a_fit_left(gcps, misses, threshold=MISMATCH_THRESHOLD):
     geometry: pure noise of spread s leaves about s times the square root of four over
     the number of points in it.
     """
-    gcps = np.asarray(gcps, dtype=float)
-    misses = np.asarray(misses, dtype=float)
-    placed = np.all(np.isfinite(misses), axis=1) & np.all(np.isfinite(gcps), axis=1)
-    gcps, misses = gcps[placed], misses[placed]
+    gcps, misses, trusted = _trusted_points(gcps, misses, threshold)
     if len(misses) == 0:
         return WhatAFitLeft((np.nan, np.nan), 0, (np.nan, np.nan))
-
-    centre = np.median(misses, axis=0)
-    spread = _MAD_TO_SIGMA * np.median(np.abs(misses - centre), axis=0)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        strays = np.hypot(*np.where(spread > 0, (misses - centre) / spread, 0.0).T)
-    trusted = strays <= threshold
     kept, where = misses[trusted], gcps[trusted]
     trusted_rms = tuple(float(value) for value in np.sqrt(np.mean(kept ** 2, axis=0)))
 
@@ -518,6 +529,56 @@ def judge_what_a_fit_left(gcps, misses, threshold=MISMATCH_THRESHOLD):
     fitted = smooth @ np.linalg.lstsq(smooth, kept, rcond=None)[0]
     systematic_rms = tuple(float(value) for value in np.sqrt(np.mean(fitted ** 2, axis=0)))
     return WhatAFitLeft(trusted_rms, int(np.count_nonzero(~trusted)), systematic_rms)
+
+
+#: The fewest pairs of neighbouring control points the matching noise is read from.
+FEWEST_NOISE_PAIRS = 10
+
+
+class NoiseAndNavigation(NamedTuple):
+    """What a fit left on its trustworthy control points, told apart into noise and navigation.
+
+    *matching_noise* is the spread of the matcher's own error on one point, in swath lines
+    and samples. *navigation_error* is the root mean square of what the navigation still
+    gets wrong across the points, the noise taken out, in lines and samples: zero when the
+    noise accounts for the whole spread, as far as the points can tell. Both are NaN when
+    fewer than :data:`FEWEST_NOISE_PAIRS` *pairs* of neighbours could be formed.
+    """
+
+    matching_noise: tuple
+    navigation_error: tuple
+    pairs: int
+
+
+def tell_noise_from_navigation(gcps, misses, closest, farthest=150.0, threshold=MISMATCH_THRESHOLD):
+    """Tell the matcher's noise from the navigation error in the misses a fit left.
+
+    Two trustworthy control points between *closest* and *farthest* swath pixels apart
+    see the same navigation error, so the difference of their misses is noise alone, and
+    its spread is that of one point's noise times the square root of two. *closest* is
+    the matcher's window: points nearer than that share pixels, and so share noise. The
+    spread is read from the median absolute deviation, so a few pairs that straddle a
+    change in the navigation barely count.
+
+    What the noise leaves of the points' root mean square is the navigation error: the
+    root of the difference of their squares. Like :func:`judge_what_a_fit_left`, it sets
+    mismatches aside first, by the same *threshold*.
+    """
+    from scipy.spatial import cKDTree
+
+    gcps, misses, trusted = _trusted_points(gcps, misses, threshold)
+    where, kept = gcps[trusted], misses[trusted]
+    pairs = (cKDTree(where).query_pairs(farthest, output_type="ndarray") if len(where) > 1
+             else np.zeros((0, 2), dtype=int))
+    pairs = pairs[np.hypot(*(where[pairs[:, 0]] - where[pairs[:, 1]]).T) >= closest]
+    if len(pairs) < FEWEST_NOISE_PAIRS:
+        return NoiseAndNavigation((np.nan, np.nan), (np.nan, np.nan), int(len(pairs)))
+    differences = kept[pairs[:, 0]] - kept[pairs[:, 1]]
+    noise = _MAD_TO_SIGMA * np.median(np.abs(differences - np.median(differences, axis=0)), axis=0) / np.sqrt(2)
+    rms = np.sqrt(np.mean(kept ** 2, axis=0))
+    error = np.sqrt(np.maximum(rms ** 2 - noise ** 2, 0.0))
+    return NoiseAndNavigation(tuple(float(value) for value in noise), tuple(float(value) for value in error),
+                              int(len(pairs)))
 
 
 def where_the_references_are_seen(gcps, ref_lons, ref_lats, heights, start_time, tle, time_offset=0.0):

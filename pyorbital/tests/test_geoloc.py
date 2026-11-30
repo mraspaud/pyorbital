@@ -2104,6 +2104,90 @@ class TestJudgingWhatAFitLeft:
         assert judged.mismatches <= 1
         assert np.all(np.isfinite(judged.trusted_rms))
 
+class TestTellingNoiseFromNavigation:
+    """Tell the matcher's noise from the navigation error in what a fit left.
+
+    Two control points near each other see the same navigation error, so the difference
+    of their misses is the matcher's noise alone. Closer than the matching window, they
+    share pixels and would share noise too, so only pairs beyond it count.
+    """
+
+    GCPS = TestJudgingWhatAFitLeft.GCPS
+
+    def test_the_noise_is_measured_where_the_navigation_is_right(self):
+        """With nothing but noise left, the noise is all there is, and the navigation error is next to nothing."""
+        from pyorbital.geoloc_avhrr import tell_noise_from_navigation
+
+        misses = np.random.default_rng(10).normal(0.0, 0.4, self.GCPS.shape)
+
+        told = tell_noise_from_navigation(self.GCPS, misses, closest=48)
+
+        np.testing.assert_allclose(told.matching_noise, 0.4, rtol=0.15)
+        assert np.all(np.asarray(told.navigation_error) < 0.2)
+
+    def test_a_navigation_error_across_the_swath_is_told_from_the_noise(self):
+        """A bow across the scan is navigation left wrong, at the size it has, whatever the noise on top."""
+        from pyorbital.geoloc_avhrr import tell_noise_from_navigation
+
+        across = (self.GCPS[:, 1] - 1024.0) / 1024.0
+        bow = np.column_stack([0.3 * np.ones(len(self.GCPS)), 0.6 - 1.2 * across ** 2])
+        misses = bow + np.random.default_rng(11).normal(0.0, 0.4, self.GCPS.shape)
+
+        told = tell_noise_from_navigation(self.GCPS, misses, closest=48)
+
+        np.testing.assert_allclose(told.matching_noise, 0.4, rtol=0.2)
+        np.testing.assert_allclose(told.navigation_error, np.sqrt(np.mean(bow ** 2, axis=0)), rtol=0.25)
+
+    def test_neighbours_sharing_a_window_do_not_hide_the_noise(self):
+        """A point matched again a few pixels off repeats its own noise, and says nothing about it."""
+        from pyorbital.geoloc_avhrr import tell_noise_from_navigation
+
+        misses = np.random.default_rng(12).normal(0.0, 0.4, self.GCPS.shape)
+        twins = np.vstack([self.GCPS, self.GCPS + [5.0, 5.0]])
+
+        told = tell_noise_from_navigation(twins, np.vstack([misses, misses]), closest=48)
+
+        np.testing.assert_allclose(told.matching_noise, 0.4, rtol=0.15)
+
+    def test_mismatches_do_not_count_as_noise(self):
+        """Ten bad matches among three hundred are set aside, as when the fit is judged."""
+        from pyorbital.geoloc_avhrr import tell_noise_from_navigation
+
+        rng = np.random.default_rng(13)
+        misses = rng.normal(0.0, 0.4, self.GCPS.shape)
+        misses[rng.choice(len(self.GCPS), 10, replace=False)] += [12.0, -15.0]
+
+        told = tell_noise_from_navigation(self.GCPS, misses, closest=48)
+
+        np.testing.assert_allclose(told.matching_noise, 0.4, rtol=0.15)
+        assert np.all(np.asarray(told.navigation_error) < 0.2)
+
+    def test_too_few_neighbours_say_nothing(self):
+        """Points too far apart to pair up give no measure of the noise, rather than a made-up one."""
+        from pyorbital.geoloc_avhrr import tell_noise_from_navigation
+
+        lonely = np.array([[0.0, 0.0], [0.0, 1000.0], [1000.0, 0.0], [1000.0, 1000.0], [500.0, 500.0]])
+
+        told = tell_noise_from_navigation(lonely, np.full(lonely.shape, 0.3), closest=48)
+
+        assert told.pairs == 0
+        assert np.all(np.isnan(told.matching_noise))
+        assert np.all(np.isnan(told.navigation_error))
+
+    def test_noise_larger_than_the_spread_leaves_no_navigation_error(self):
+        """Neighbours that disagree more than the misses spread leave nothing to the navigation, not a NaN."""
+        from pyorbital.geoloc_avhrr import tell_noise_from_navigation
+
+        lines, samples = np.meshgrid(np.arange(20), np.arange(15), indexing="ij")
+        checkered = 0.4 * (-1.0) ** (lines + samples).ravel()
+        misses = np.column_stack([checkered, checkered])
+
+        told = tell_noise_from_navigation(self.GCPS, misses, closest=48)
+
+        assert np.all(np.asarray(told.matching_noise) > 0.4)
+        assert told.navigation_error == (0.0, 0.0)
+
+
 @pytest.mark.filterwarnings("ignore:pyorbital is using the legacy rotation order")
 class TestFittingInSwathPixels:
     """Fit a navigation to control points, judging each miss in the pixels it was measured in.
